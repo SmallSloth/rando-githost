@@ -17,7 +17,7 @@ env:
   # Folder in the repo that holds domains.txt and index.html.
   SRC_DIR: "protonvpn-wireproxy"
   # Your PC's LAN address and the wireproxy port. Edit if your PC's IP changes.
-  PROXY_ADDR: "192.168.1.59:8118"
+  PROXY_ADDR: "192.168.1.30:8118"
 
 jobs:
   build:
