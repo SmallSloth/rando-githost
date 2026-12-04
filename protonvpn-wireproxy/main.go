@@ -413,11 +413,10 @@ func handle(c net.Conn, tnet *netstack.Net, s *settings, pac string) {
 	if auth != authAccepted {
 		io.WriteString(c, "HTTP/1.1 407 Proxy Authentication Required\r\n"+
 			"Proxy-Authenticate: Basic realm=\"proxy\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-		if auth == authMissing {
-			// A 407 challenge without credentials is a normal first step for many
-			// browsers and proxy clients. It is not an authentication failure.
-			logProxyError("[AUTH-CHALLENGE] client=%s target=%s (credentials requested)", c.RemoteAddr(), req.Host)
-		} else {
+		if auth == authRejected {
+			// Only log credentials that were actually supplied and rejected.
+			// A missing Proxy-Authorization header is a normal 407 challenge,
+			// commonly seen on the first CONNECT for each HTTPS connection.
 			stats.authFailed.Add(1)
 			stats.failed.Add(1)
 			logProxyError("[AUTH-FAIL] client=%s target=%s (invalid proxy credentials)", c.RemoteAddr(), req.Host)
@@ -515,12 +514,11 @@ type copyResult struct {
 
 func markProxySuccess() {
 	n := stats.proxied.Add(1)
-	// Refresh the one-line counter in batches to avoid flooding the console.
-	if n%10 == 0 {
-		progressMu.Lock()
-		fmt.Printf("\r[HTTP proxy] successful connections: %d", n)
-		progressMu.Unlock()
-	}
+	// Refresh the single-line counter immediately for every successful proxy
+	// connection. The mutex keeps concurrent handlers from interleaving output.
+	progressMu.Lock()
+	fmt.Printf("\r[HTTP proxy] successful connections: %d", n)
+	progressMu.Unlock()
 }
 
 func logProxyError(format string, args ...any) {
@@ -539,9 +537,17 @@ func isClosedConnError(err error) bool {
 		return true
 	}
 	s := strings.ToLower(err.Error())
+	// These errors commonly occur when a client abruptly disconnects, such
+	// as a phone sleeping or leaving Wi-Fi. Treat them as normal stream
+	// teardown rather than logging them as proxy/WireGuard failures.
 	return strings.Contains(s, "closed network connection") ||
 		strings.Contains(s, "use of closed network connection") ||
-		strings.Contains(s, "broken pipe") || strings.Contains(s, "connection reset by peer")
+		strings.Contains(s, "broken pipe") ||
+		strings.Contains(s, "connection reset by peer") ||
+		strings.Contains(s, "forcibly closed by the remote host") ||
+		strings.Contains(s, "wsarecv") ||
+		strings.Contains(s, "wsaeconnreset") ||
+		strings.Contains(s, "connection aborted")
 }
 
 type proxyAuthResult uint8
