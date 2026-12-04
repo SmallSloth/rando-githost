@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -22,6 +23,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.zx2c4.com/wireguard/conn"
@@ -35,6 +37,16 @@ type settings struct {
 	password  string
 	wireguard string
 	keepalive int
+	domains   []string
+}
+
+var stats struct {
+	total      atomic.Int64
+	proxied    atomic.Int64
+	failed     atomic.Int64
+	authFailed atomic.Int64
+	bytesUp    atomic.Int64
+	bytesDown  atomic.Int64
 }
 
 type wgConf struct {
@@ -47,6 +59,7 @@ type wgConf struct {
 }
 
 func main() {
+	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
 	dir := exeDir()
 	s, created := loadSettings(filepath.Join(dir, "settings.txt"))
 	if created {
@@ -55,6 +68,17 @@ func main() {
 		fmt.Println("Proxy password:", s.password)
 		fmt.Println()
 	}
+
+	_, port, splitErr := net.SplitHostPort(s.listen)
+	if splitErr != nil {
+		fatal("Invalid listen address " + s.listen + ": " + splitErr.Error())
+	}
+	pac := generatePAC(s.domains, port)
+	pacPath := filepath.Join(dir, "proxy.pac")
+	if err := os.WriteFile(pacPath, []byte(pac), 0644); err != nil {
+		fatal("Could not write " + pacPath + ": " + err.Error())
+	}
+	fmt.Println("Generated PAC file:", pacPath)
 
 	confPath := s.wireguard
 	if !filepath.IsAbs(confPath) {
@@ -78,8 +102,13 @@ func main() {
 			"\nIs another copy (or Tor / wireproxy) already using that port?")
 	}
 
-	_, port, _ := net.SplitHostPort(s.listen)
-	fmt.Println("Proxy is running on port", port)
+	fmt.Println("Proxy and PAC server are running on port", port)
+	fmt.Println("PAC URL: http://<LAN-IP>:" + port + "/proxy.pac")
+	if len(s.domains) == 0 {
+		fmt.Println("PAC routing: no domains configured; all traffic is DIRECT")
+	} else {
+		fmt.Println("PAC-routed domains:", strings.Join(s.domains, ", "))
+	}
 	fmt.Println("Set your phone's proxy server to one of:", strings.Join(lanAddrs(), ", "))
 	if s.password == "" {
 		fmt.Println("WARNING: no password set, anyone on your network can use this proxy.")
@@ -90,9 +119,13 @@ func main() {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
+				if !strings.Contains(err.Error(), "use of closed network connection") {
+					log.Printf("[ERROR] listener accept failed: %v", err)
+				}
 				return
 			}
-			go handle(c, tnet, s)
+			log.Printf("[INCOMING] client=%s", c.RemoteAddr())
+			go handle(c, tnet, s, pac)
 		}
 	}()
 
@@ -118,7 +151,9 @@ func loadSettings(path string) (*settings, bool) {
 		text := fmt.Sprintf("# protonproxy settings. Edit, then restart.\n"+
 			"# Leave password empty to turn the login off (not recommended).\n"+
 			"listen=%s\nusername=%s\npassword=%s\nwireguard=%s\n"+
-			"# Seconds between keepalive packets. 0 = off.\nkeepalive=%d\n",
+			"# Seconds between keepalive packets. 0 = off.\nkeepalive=%d\n"+
+			"# Comma-separated domains routed through WireGuard. Subdomains are included.\n"+
+			"domains=\n",
 			s.listen, s.username, s.password, s.wireguard, s.keepalive)
 		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
 			fatal("Could not create " + path + ":\n  " + err.Error())
@@ -128,6 +163,7 @@ func loadSettings(path string) (*settings, bool) {
 	if err != nil {
 		fatal("Could not read " + path + ":\n  " + err.Error())
 	}
+	hasDomainsSetting := false
 	for _, raw := range strings.Split(string(data), "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -151,6 +187,22 @@ func loadSettings(path string) (*settings, bool) {
 			if n, err := strconv.Atoi(v); err == nil && n >= 0 {
 				s.keepalive = n
 			}
+		case "domains":
+			hasDomainsSetting = true
+			for _, d := range strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ';' || r == ' ' || r == '\t' }) {
+				d = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(d)), ".")
+				if d != "" {
+					s.domains = append(s.domains, d)
+				}
+			}
+		}
+	}
+	if !hasDomainsSetting {
+		addition := "\n# Comma-separated domains routed through WireGuard. Subdomains are included.\ndomains=\n"
+		if err := os.WriteFile(path, append(data, []byte(addition)...), 0600); err != nil {
+			log.Printf("[WARN] could not add domains setting to %s: %v", path, err)
+		} else {
+			log.Printf("[CONFIG] added domains= setting to %s", path)
 		}
 	}
 	return s, false
@@ -173,6 +225,7 @@ func parseWG(path string) (*wgConf, error) {
 	}
 	c := &wgConf{}
 	section := ""
+	hasDomainsSetting := false
 	for _, raw := range strings.Split(string(data), "\n") {
 		line := strings.TrimSpace(raw)
 		if i := strings.Index(line, "#"); i >= 0 {
@@ -300,40 +353,178 @@ func selfTest(tnet *netstack.Net) {
 	fmt.Println("Tunnel OK. Exit country:", strings.TrimSpace(string(body)))
 }
 
-// ---- proxy ----
+// ---- proxy and PAC hosting ----
 
-func handle(c net.Conn, tnet *netstack.Net, s *settings) {
+// generatePAC creates a PAC script that sends only configured domains through
+// this same LAN listener. location.hostname makes it work on any LAN address.
+func generatePAC(domains []string, port string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "// Generated by protonproxy. Edit domains in settings.txt, not here.\n")
+	fmt.Fprintf(&b, "var proxy = \"PROXY \" + location.hostname + \":%s\";\n", port)
+	b.WriteString("var proxyDomains = [")
+	for i, d := range domains {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(&b, "%q", d)
+	}
+	b.WriteString("];\n")
+	b.WriteString(`function FindProxyForURL(url, host) {
+  host = host.toLowerCase();
+  if (isPlainHostName(host) || host === "localhost" ||
+      shExpMatch(host, "*.local") || isInNet(host, "10.0.0.0", "255.0.0.0") ||
+      isInNet(host, "172.16.0.0", "255.240.0.0") ||
+      isInNet(host, "192.168.0.0", "255.255.0.0") ||
+      isInNet(host, "127.0.0.0", "255.0.0.0")) return "DIRECT";
+  for (var i = 0; i < proxyDomains.length; i++) {
+    var d = proxyDomains[i];
+    if (host === d || dnsDomainIs(host, "." + d)) return proxy;
+  }
+  return "DIRECT";
+}
+`)
+	return b.String()
+}
+
+func handle(c net.Conn, tnet *netstack.Net, s *settings, pac string) {
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(30 * time.Second))
 	br := bufio.NewReader(c)
 	req, err := http.ReadRequest(br)
 	if err != nil {
+		stats.failed.Add(1)
+		log.Printf("[ERROR] client=%s could not read request: %v", c.RemoteAddr(), err)
 		return
 	}
+
+	// The PAC file is hosted by the exact same listener and port as the proxy.
+	if req.Method == http.MethodGet && (req.URL.Path == "/proxy.pac" || req.URL.Path == "/") {
+		fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Length: %d\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n%s", len(pac), pac)
+		log.Printf("[PAC] served %s to %s", req.URL.Path, c.RemoteAddr())
+		return
+	}
+
+	stats.total.Add(1)
 	if !authOK(req, s) {
+		stats.authFailed.Add(1)
+		stats.failed.Add(1)
 		io.WriteString(c, "HTTP/1.1 407 Proxy Authentication Required\r\n"+
 			"Proxy-Authenticate: Basic realm=\"proxy\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		log.Printf("[AUTH-FAIL] client=%s target=%s", c.RemoteAddr(), req.Host)
+		logStats()
 		return
 	}
+
 	if req.Method != http.MethodConnect {
-		io.WriteString(c, "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		if req.URL == nil || !req.URL.IsAbs() || req.URL.Host == "" {
+			stats.failed.Add(1)
+			io.WriteString(c, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			log.Printf("[WARN] invalid forward-proxy request client=%s method=%s", c.RemoteAddr(), req.Method)
+			return
+		}
+		forwardHTTP(c, req, tnet)
 		return
 	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	remote, err := tnet.DialContext(ctx, "tcp", req.Host)
 	if err != nil {
+		stats.failed.Add(1)
 		io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		log.Printf("[ERROR] tunnel dial failed client=%s target=%s error=%v", c.RemoteAddr(), req.Host, err)
+		logStats()
 		return
 	}
 	defer remote.Close()
+	stats.proxied.Add(1)
 	io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
 	c.SetDeadline(time.Time{})
+	log.Printf("[PROXY-OK] client=%s target=%s", c.RemoteAddr(), req.Host)
+	logStats()
 
-	done := make(chan struct{}, 2)
-	go func() { io.Copy(remote, br); done <- struct{}{} }()
-	go func() { io.Copy(c, remote); done <- struct{}{} }()
-	<-done
+	done := make(chan copyResult, 2)
+	go func() { n, e := io.Copy(remote, br); done <- copyResult{"up", n, e} }()
+	go func() { n, e := io.Copy(c, remote); done <- copyResult{"down", n, e} }()
+	first := <-done
+	if first.direction == "up" {
+		stats.bytesUp.Add(first.n)
+	} else {
+		stats.bytesDown.Add(first.n)
+	}
+	if first.err != nil {
+		log.Printf("[ERROR] copy %s target=%s: %v", first.direction, req.Host, first.err)
+	}
+	_ = remote.Close()
+	_ = c.Close()
+	second := <-done
+	if second.direction == "up" {
+		stats.bytesUp.Add(second.n)
+	} else {
+		stats.bytesDown.Add(second.n)
+	}
+	if second.err != nil && !strings.Contains(second.err.Error(), "closed network connection") {
+		log.Printf("[ERROR] copy %s target=%s: %v", second.direction, req.Host, second.err)
+	}
+	log.Printf("[CONNECTION-CLOSED] target=%s up=%s down=%s", req.Host, formatBytes(first.nFor("up", second)), formatBytes(first.nFor("down", second)))
+	logStats()
+}
+
+// forwardHTTP handles ordinary HTTP proxy requests (absolute-form URLs). HTTPS
+// requests use CONNECT and are handled by the tunnel-copy path below.
+func forwardHTTP(clientConn net.Conn, req *http.Request, tnet *netstack.Net) {
+	_ = clientConn.SetDeadline(time.Time{})
+	target := req.URL.String()
+	ctx, cancel := context.WithTimeout(req.Context(), 60*time.Second)
+	defer cancel()
+	req = req.WithContext(ctx)
+	req.RequestURI = ""
+	req.Header.Del("Proxy-Authorization")
+	req.Header.Del("Proxy-Connection")
+	transport := &http.Transport{
+		DialContext:         tnet.DialContext,
+		DisableKeepAlives:   true,
+		TLSHandshakeTimeout: 15 * time.Second,
+	}
+	defer transport.CloseIdleConnections()
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		stats.failed.Add(1)
+		io.WriteString(clientConn, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		log.Printf("[ERROR] HTTP tunnel request failed target=%s error=%v", target, err)
+		logStats()
+		return
+	}
+	defer resp.Body.Close()
+	stats.proxied.Add(1)
+	if err := resp.Write(clientConn); err != nil {
+		log.Printf("[ERROR] writing HTTP response target=%s: %v", target, err)
+	} else {
+		log.Printf("[HTTP-OK] target=%s status=%s", target, resp.Status)
+	}
+	logStats()
+}
+
+type copyResult struct {
+	direction string
+	n         int64
+	err       error
+}
+
+func (r copyResult) nFor(direction string, other copyResult) int64 {
+	if r.direction == direction {
+		return r.n
+	}
+	if other.direction == direction {
+		return other.n
+	}
+	return 0
+}
+func formatBytes(n int64) string { return fmt.Sprintf("%d B", n) }
+func logStats() {
+	log.Printf("[TOTALS] CONNECT=%d successful=%d failed=%d auth-failed=%d uploaded=%s downloaded=%s",
+		stats.total.Load(), stats.proxied.Load(), stats.failed.Load(), stats.authFailed.Load(),
+		formatBytes(stats.bytesUp.Load()), formatBytes(stats.bytesDown.Load()))
 }
 
 func authOK(r *http.Request, s *settings) bool {
