@@ -409,12 +409,19 @@ func handle(c net.Conn, tnet *netstack.Net, s *settings, pac string) {
 		return
 	}
 
-	if !authOK(req, s) {
-		stats.authFailed.Add(1)
-		stats.failed.Add(1)
+	auth := checkProxyAuth(req, s)
+	if auth != authAccepted {
 		io.WriteString(c, "HTTP/1.1 407 Proxy Authentication Required\r\n"+
 			"Proxy-Authenticate: Basic realm=\"proxy\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-		logProxyError("[AUTH-FAIL] client=%s target=%s", c.RemoteAddr(), req.Host)
+		if auth == authMissing {
+			// A 407 challenge without credentials is a normal first step for many
+			// browsers and proxy clients. It is not an authentication failure.
+			logProxyError("[AUTH-CHALLENGE] client=%s target=%s (credentials requested)", c.RemoteAddr(), req.Host)
+		} else {
+			stats.authFailed.Add(1)
+			stats.failed.Add(1)
+			logProxyError("[AUTH-FAIL] client=%s target=%s (invalid proxy credentials)", c.RemoteAddr(), req.Host)
+		}
 		return
 	}
 
@@ -537,21 +544,48 @@ func isClosedConnError(err error) bool {
 		strings.Contains(s, "broken pipe") || strings.Contains(s, "connection reset by peer")
 }
 
-func authOK(r *http.Request, s *settings) bool {
+type proxyAuthResult uint8
+
+const (
+	authAccepted proxyAuthResult = iota
+	authMissing
+	authRejected
+)
+
+// checkProxyAuth distinguishes an initial, credential-free proxy request from
+// credentials that were actually supplied but are invalid. Authentication
+// scheme names are case-insensitive per HTTP semantics.
+func checkProxyAuth(r *http.Request, s *settings) proxyAuthResult {
 	if s.password == "" {
-		return true
+		return authAccepted
 	}
-	h := r.Header.Get("Proxy-Authorization")
-	const prefix = "Basic "
-	if !strings.HasPrefix(h, prefix) {
-		return false
+
+	h := strings.TrimSpace(r.Header.Get("Proxy-Authorization"))
+	if h == "" {
+		return authMissing
 	}
-	raw, err := base64.StdEncoding.DecodeString(h[len(prefix):])
+
+	parts := strings.Fields(h)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Basic") {
+		return authRejected
+	}
+	credentials := parts[1]
+
+	raw, err := base64.StdEncoding.DecodeString(credentials)
 	if err != nil {
-		return false
+		return authRejected
 	}
 	want := s.username + ":" + s.password
-	return subtle.ConstantTimeCompare(raw, []byte(want)) == 1
+	if subtle.ConstantTimeCompare(raw, []byte(want)) != 1 {
+		return authRejected
+	}
+	return authAccepted
+}
+
+// authOK is retained as a small compatibility helper for any local tests or
+// callers that only need a boolean result.
+func authOK(r *http.Request, s *settings) bool {
+	return checkProxyAuth(r, s) == authAccepted
 }
 
 // ---- helpers ----
