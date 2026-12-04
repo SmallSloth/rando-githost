@@ -225,7 +225,6 @@ func parseWG(path string) (*wgConf, error) {
 	}
 	c := &wgConf{}
 	section := ""
-	hasDomainsSetting := false
 	for _, raw := range strings.Split(string(data), "\n") {
 		line := strings.TrimSpace(raw)
 		if i := strings.Index(line, "#"); i >= 0 {
